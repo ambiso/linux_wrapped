@@ -16,6 +16,7 @@ pub struct Event {
     pub man_page: Option<String>,
     pub vcs: Option<Vcs>,
     pub arguments: u64,
+    pub known_alias: bool,
 }
 
 #[derive(Default)]
@@ -291,7 +292,7 @@ fn summarize<'a>(commands: &HashMap<String, u32>, events: &'a mut [Event]) -> Hi
             }
         }
 
-        if seconds <= 30 && before.arguments == after.arguments {
+        if seconds <= 30 && !before.known_alias && before.arguments == after.arguments {
             let more_common = commands.get(names.1) > commands.get(names.0);
             if resembles_typo(names.0, names.1, more_common) {
                 *typo_counts.entry(names).or_default() += 1;
@@ -403,6 +404,7 @@ mod tests {
             man_page: None,
             vcs: None,
             arguments: 0,
+            known_alias: false,
         };
         let mut events = [
             event(Month::February, 3, 0, 0, "jj"),
@@ -452,6 +454,7 @@ mod tests {
             man_page: None,
             vcs: None,
             arguments: 0,
+            known_alias: false,
         })
         .collect();
         let highlights = summarize(&HashMap::new(), &mut events);

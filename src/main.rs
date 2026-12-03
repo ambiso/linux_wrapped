@@ -1,3 +1,4 @@
+mod aliases;
 mod history;
 mod reports;
 
@@ -7,6 +8,7 @@ use std::{
     env, fmt,
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, IsTerminal},
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -15,7 +17,7 @@ use terminal_size::{terminal_size_of, Height, Width};
 use time::{OffsetDateTime, UtcOffset};
 use unicode_width::UnicodeWidthStr;
 
-use history::Entry;
+use {aliases::Aliases, history::Entry};
 
 #[derive(Clone, Copy)]
 enum Vcs {
@@ -129,6 +131,7 @@ fn process_command_history(
     state: &mut State,
     command_history: impl Iterator<Item = Entry>,
     year: Option<i32>,
+    aliases: &Aliases,
 ) {
     for entry in command_history {
         let time = entry.timestamp.and_then(local_time);
@@ -146,10 +149,17 @@ fn process_command_history(
         };
         *state.commands.entry(command.clone()).or_default() += 1;
 
+        let known_alias = aliases.contains(&command);
+        let (target, prefix) = aliases.resolve(&command).unwrap_or_else(|| {
+            // An unsupported definition still overrides the built-in alias shortcuts.
+            (if known_alias { "" } else { command.as_str() }, Vec::new())
+        });
         let mut signature = DefaultHasher::new();
-        let mut args = words.inspect(|word| word.hash(&mut signature));
+        let mut args = prefix
+            .into_iter()
+            .chain(words.inspect(|word| word.hash(&mut signature)));
         let mut manual = None;
-        let vcs = match command.as_str() {
+        let vcs = match target {
             "man" => {
                 manual = man_page(&mut args);
                 if let Some(page) = &manual {
@@ -188,6 +198,7 @@ fn process_command_history(
                 man_page: manual,
                 vcs,
                 arguments: signature.finish(),
+                known_alias,
             });
         }
     }
@@ -304,41 +315,74 @@ fn clip(text: &str, columns: usize) -> Cow<'_, str> {
     Cow::Borrowed(text)
 }
 
-const USAGE: &str = "Usage: linux_wrapped [--year YEAR]\n\nSummarize saved fish and Zsh history. --year uses the local calendar and includes only timestamped entries.\nHISTFILE selects a Zsh history file. An exported fish_history selects a fish session.";
+const USAGE: &str = "Usage: linux_wrapped [--year YEAR] [--fish-aliases FILE] [--zsh-aliases FILE]\n\nSummarize saved fish and Zsh history. --year uses the local calendar and includes only timestamped entries.\nHISTFILE selects a Zsh history file. An exported fish_history selects a fish session.\nAlias listings come from fish `alias` or Zsh `alias -rL`. Use - to read a listing from standard input.";
 
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    let year = match args.as_slice() {
-        [] => None,
-        [help] if help == "--help" || help == "-h" => {
-            println!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        [flag, value] if flag == "--year" => {
-            let year = value.to_str().and_then(|year| year.parse().ok());
-            if year.is_none_or(|year| !(1..=9999).contains(&year)) {
-                eprintln!("YEAR must be between 1 and 9999.\n\n{USAGE}");
-                return ExitCode::FAILURE;
-            }
-            year
-        }
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    print_report(year);
-    ExitCode::SUCCESS
+    if let Err(message) = run() {
+        eprintln!("{message}\n\n{USAGE}");
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
-fn print_report(year: Option<i32>) {
+fn run() -> Result<(), String> {
+    let mut args = env::args_os().skip(1);
+    let mut year = None;
+    let mut fish_aliases = None;
+    let mut zsh_aliases = None;
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--help" | "-h") => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            Some("--year") => {
+                year = args.next().and_then(|year| year.to_str()?.parse().ok());
+                if year.is_none_or(|year| !(1..=9999).contains(&year)) {
+                    return Err("YEAR must be between 1 and 9999.".to_owned());
+                }
+            }
+            Some("--fish-aliases" | "--zsh-aliases") => {
+                let path = args
+                    .next()
+                    .filter(|path| !path.is_empty() && !path.to_string_lossy().starts_with("--"))
+                    .ok_or_else(|| format!("{} requires a file or -.", flag.to_string_lossy()))?;
+                if flag == "--fish-aliases" {
+                    fish_aliases = Some(PathBuf::from(path));
+                } else {
+                    zsh_aliases = Some(PathBuf::from(path));
+                }
+            }
+            _ => return Err(format!("Unexpected argument {}.", flag.to_string_lossy())),
+        }
+    }
+    if fish_aliases.as_deref() == Some(Path::new("-"))
+        && zsh_aliases.as_deref() == Some(Path::new("-"))
+    {
+        return Err("Only one alias listing can use standard input.".to_owned());
+    }
+
+    let read_aliases = |path: Option<PathBuf>| match path {
+        Some(path) => Aliases::read(&path)
+            .map_err(|error| format!("Could not read alias listing {} ({error}).", path.display())),
+        None => Ok(Aliases::default()),
+    };
+    print_report(
+        year,
+        &read_aliases(fish_aliases)?,
+        &read_aliases(zsh_aliases)?,
+    );
+    Ok(())
+}
+
+fn print_report(year: Option<i32>, fish_aliases: &Aliases, zsh_aliases: &Aliases) {
     let mut state = State::default();
     if let Some(history) = history::zsh() {
-        process_command_history(&mut state, history, year);
+        process_command_history(&mut state, history, year, zsh_aliases);
     }
     if let Some(history) = history::fish() {
-        process_command_history(&mut state, history, year);
+        process_command_history(&mut state, history, year, fish_aliases);
     }
     if state.commands.is_empty() {
         if let Some(year) = year {
@@ -426,7 +470,12 @@ mod tests {
     fn fish_multiline_entries_count_the_first_command() {
         let mut state = State::default();
         let entries = [b"git\nstatus".as_slice(), b"man\t 2\topen"];
-        process_command_history(&mut state, entries.into_iter().map(untimed), None);
+        process_command_history(
+            &mut state,
+            entries.into_iter().map(untimed),
+            None,
+            &Aliases::default(),
+        );
 
         assert_eq!(state.commands.get("git"), Some(&1));
         assert!(state.git_subcommands.is_empty());
@@ -449,7 +498,7 @@ mod tests {
         ];
         let mut state = State::default();
         let history = entries.into_iter().map(|entry| untimed(entry.as_bytes()));
-        process_command_history(&mut state, history, None);
+        process_command_history(&mut state, history, None, &Aliases::default());
 
         assert_eq!(state.commands.get("jj"), Some(&9));
         assert_eq!(state.git_subcommands.get("log"), Some(&1));
@@ -479,6 +528,7 @@ mod tests {
             &mut state,
             entries.into_iter().map(|entry| untimed(entry.as_bytes())),
             None,
+            &Aliases::default(),
         );
         assert_eq!(
             state.git_subcommands,
@@ -488,5 +538,31 @@ mod tests {
                 ("commit".to_owned(), 1),
             ])
         );
+    }
+
+    #[test]
+    fn alias_arguments_feed_categories_and_top_commands_keep_typed_names() {
+        let aliases = Aliases::parse(
+            br#"alias gs='g status'
+alias g='git -C "my repo"'
+alias jlog 'jj --no-pager log'
+alias manual='man 1'
+alias ga='echo test | cat'
+"#
+            .as_slice(),
+        )
+        .unwrap();
+        let entries = [b"gs".as_slice(), b"g log", b"jlog", b"manual git", b"ga"];
+        let mut state = State::default();
+        process_command_history(&mut state, entries.into_iter().map(untimed), None, &aliases);
+
+        assert_eq!(
+            state.git_subcommands,
+            HashMap::from([("status".to_owned(), 1), ("log".to_owned(), 1)])
+        );
+        assert_eq!(state.jj_subcommands, HashMap::from([("log".to_owned(), 1)]));
+        assert_eq!(state.man_pages, HashMap::from([("git".to_owned(), 1)]));
+        assert_eq!(state.commands.get("gs"), Some(&1));
+        assert!(!state.commands.contains_key("git"));
     }
 }

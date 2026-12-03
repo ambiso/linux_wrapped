@@ -21,6 +21,7 @@
             builtins.concatStringsSep "\n" (builtins.attrNames pkgs)
           );
           meta.mainProgram = manifest.name;
+          meta.license = pkgs.lib.licenses.eupl12;
         };
       });
 

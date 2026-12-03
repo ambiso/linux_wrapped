@@ -7,4 +7,7 @@ edition = "2021"
 
 [dependencies]
 home = "0.5.9"
-rand = "0.8.5"
+shlex = "2.0.1"
+terminal_size = "0.4.4"
+time = { version = "0.3.55", features = ["local-offset"] }
+unicode-width = "0.2.3"

@@ -1,179 +1,492 @@
+mod history;
+mod reports;
+
 use std::{
+    borrow::Cow,
     collections::HashMap,
-    fs::File,
-    io::{BufRead, BufReader, Split},
-    iter::Peekable,
+    env, fmt,
+    hash::{DefaultHasher, Hash, Hasher},
+    io::{self, IsTerminal},
+    process::ExitCode,
 };
 
-use rand::seq::SliceRandom;
+use shlex::bytes::Shlex;
+use terminal_size::{terminal_size_of, Height, Width};
+use time::{OffsetDateTime, UtcOffset};
+use unicode_width::UnicodeWidthStr;
 
-trait CommandHistory: Iterator<Item = Vec<u8>> {}
+use history::Entry;
 
-impl<T: Iterator<Item = Vec<u8>>> CommandHistory for T {}
-
-struct ZshHistory {
-    lines: Peekable<Split<BufReader<File>>>,
-}
-
-impl ZshHistory {
-    fn new() -> Option<Self> {
-        let mut path = home::home_dir()?;
-        path.push(".zsh_history");
-        let f = File::open(path).ok()?;
-        let br = BufReader::new(f);
-        Some(Self {
-            lines: br.split(b'\n').peekable(),
-        })
-    }
-}
-
-impl Iterator for ZshHistory {
-    type Item = Vec<u8>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let item = self.lines.next();
-            item.as_ref()?;
-            if let Some(mut result) = item.transpose().ok().flatten().and_then(|x| {
-                if x.len() == 0 || x[0] != b':' {
-                    return None;
-                }
-                let mut it = x.split(|x| *x == b';');
-                it.next();
-                it.next().map(|x| x.to_owned())
-            }) {
-                while let Some(next) = self.lines.peek().as_ref() {
-                    if next.as_ref().unwrap().starts_with(b":") {
-                        break;
-                    }
-                    result.extend(&self.lines.next().unwrap().unwrap());
-                }
-
-                return Some(result);
-            }
-        }
-    }
+#[derive(Clone, Copy)]
+enum Vcs {
+    Git,
+    Jj,
 }
 
 #[derive(Default)]
 struct State {
     man_pages: HashMap<String, u32>,
     git_subcommands: HashMap<String, u32>,
+    jj_subcommands: HashMap<String, u32>,
     commands: HashMap<String, u32>,
+    events: Vec<reports::Event>,
 }
 
-fn process_command_history(state: &mut State, command_history: &mut dyn CommandHistory) {
+fn vcs_subcommand(vcs: Vcs, args: &mut impl Iterator<Item = Vec<u8>>) -> Option<Vec<u8>> {
+    while let Some(mut arg) = args.next() {
+        let mut option = arg.splitn(2, |&byte| byte == b'=');
+        let name = option.next().unwrap();
+        let has_value = option.next().is_some();
+        match (vcs, name) {
+            (
+                Vcs::Git,
+                b"-C" | b"-c" | b"--git-dir" | b"--work-tree" | b"--namespace" | b"--config-env"
+                | b"--attr-source" | b"--shallow-file",
+            )
+            | (
+                Vcs::Jj,
+                b"-R" | b"--repository" | b"--at-operation" | b"--at-op" | b"--color" | b"--config"
+                | b"--config-file" | b"--config-toml",
+            ) => {
+                if !has_value {
+                    args.next()?;
+                }
+            }
+            (Vcs::Git, b"--exec-path") if has_value => {}
+            (
+                Vcs::Git,
+                b"-p"
+                | b"-P"
+                | b"--paginate"
+                | b"--no-pager"
+                | b"--no-replace-objects"
+                | b"--no-lazy-fetch"
+                | b"--no-optional-locks"
+                | b"--no-advice"
+                | b"--bare"
+                | b"--literal-pathspecs"
+                | b"--no-literal-pathspecs"
+                | b"--glob-pathspecs"
+                | b"--noglob-pathspecs"
+                | b"--icase-pathspecs",
+            )
+            | (
+                Vcs::Jj,
+                b"--ignore-working-copy"
+                | b"--no-integrate-operation"
+                | b"--ignore-immutable"
+                | b"--debug"
+                | b"--quiet"
+                | b"--no-pager"
+                | [b'-', b'R', _, ..],
+            ) => {}
+            (_, [first, ..]) if first.is_ascii_alphanumeric() => {
+                // Shell operators can be attached directly to the subcommand.
+                if let Some(end) = arg.iter().position(|byte| b";&|<>".contains(byte)) {
+                    arg.truncate(end);
+                }
+                return Some(arg);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn count_word(counts: &mut HashMap<String, u32>, word: &[u8]) {
+    if let Ok(word) = std::str::from_utf8(word) {
+        *counts.entry(word.to_owned()).or_default() += 1;
+    }
+}
+
+fn local_time(seconds: i64) -> Option<OffsetDateTime> {
+    let time = OffsetDateTime::from_unix_timestamp(seconds).ok()?;
+    time.checked_to_offset(UtcOffset::local_offset_at(time).unwrap_or(UtcOffset::UTC))
+}
+
+fn man_page(args: &mut impl Iterator<Item = Vec<u8>>) -> Option<String> {
+    let mut page = args.next()?;
+    if page == b"--" {
+        page = args.next()?;
+    }
+    let section_digits = page.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if section_digits > 0 && section_digits == page.len() {
+        page = args.next()?;
+    } else if section_digits > 0
+        && section_digits + 1 == page.len()
+        && page[section_digits].is_ascii_alphabetic()
+    {
+        if let Some(topic) = args.next() {
+            page = topic;
+        }
+    }
+    String::from_utf8(page)
+        .ok()
+        .filter(|page| !page.is_empty() && !page.starts_with('-'))
+}
+
+fn process_command_history(
+    state: &mut State,
+    command_history: impl Iterator<Item = Entry>,
+    year: Option<i32>,
+) {
     for entry in command_history {
-        let mut it = entry.split(|x| *x == b' ');
-        let mut cmd = it.next();
-        while let Some(icmd) = cmd {
-            // incomplete parsing of env-vars (in theory this could be an escaped equals sign, or part of a string)
-            if icmd.contains(&b'=') {
-                cmd = it.next();
-            } else {
-                break;
-            }
+        let time = entry.timestamp.and_then(local_time);
+        if year.is_some_and(|year| time.map(|time| time.year()) != Some(year)) {
+            continue;
         }
-        let arg1 = it.next();
-        let arg2 = it.next();
-        (|| {
-            if let (Some(b"man"), Some(arg1), arg2) = (cmd, arg1, arg2) {
-                let mut page = arg1;
-                if arg1.iter().all(|x| x.is_ascii_digit()) {
-                    if let Some(arg2) = arg2 {
-                        page = arg2;
-                    } else {
-                        return Ok(());
-                    }
-                }
-                *state
-                    .man_pages
-                    .entry(String::from_utf8(page.to_owned())?)
-                    .or_default() += 1;
-            }
-            Result::<(), Box<dyn std::error::Error>>::Ok(())
-        })()
-        .ok();
-        (|| {
-            match (cmd, arg1) {
-                (Some(b"g" | b"git"), Some(subcommand)) => {
-                    *state
-                        .git_subcommands
-                        .entry(String::from_utf8(subcommand.to_owned())?)
-                        .or_default() += 1;
-                }
-                (Some(b"gc" | b"gca"), _) => {
-                    *state
-                        .git_subcommands
-                        .entry(String::from_utf8(b"commit".to_vec())?)
-                        .or_default() += 1;
-                }
-                (Some(b"ga" | b"gau"), _) => {
-                    *state
-                        .git_subcommands
-                        .entry(String::from_utf8(b"add".to_vec())?)
-                        .or_default() += 1;
-                }
-                _ => {}
-            }
-            Result::<(), Box<dyn std::error::Error>>::Ok(())
-        })()
-        .ok();
-        (|| {
-            if let Some(cmd) = cmd {
-                *state
-                    .commands
-                    .entry(String::from_utf8(cmd.to_owned())?)
-                    .or_default() += 1;
-            };
+        let first_line = entry.command.split(|&byte| byte == b'\n').next().unwrap();
+        let mut words = Shlex::new(first_line);
+        // Skip leading environment assignments before identifying the command.
+        let Some(command) = words.find(|word| !word.is_empty() && !word.contains(&b'=')) else {
+            continue;
+        };
+        let Ok(command) = String::from_utf8(command) else {
+            continue;
+        };
+        *state.commands.entry(command.clone()).or_default() += 1;
 
-            Result::<(), Box<dyn std::error::Error>>::Ok(())
-        })()
-        .ok();
+        let mut signature = DefaultHasher::new();
+        let mut args = words.inspect(|word| word.hash(&mut signature));
+        let mut manual = None;
+        let vcs = match command.as_str() {
+            "man" => {
+                manual = man_page(&mut args);
+                if let Some(page) = &manual {
+                    *state.man_pages.entry(page.clone()).or_default() += 1;
+                }
+                None
+            }
+            "g" | "git" => {
+                if let Some(subcommand) = vcs_subcommand(Vcs::Git, &mut args) {
+                    count_word(&mut state.git_subcommands, &subcommand);
+                }
+                Some(Vcs::Git)
+            }
+            "gc" | "gca" => {
+                count_word(&mut state.git_subcommands, b"commit");
+                Some(Vcs::Git)
+            }
+            "ga" | "gau" => {
+                count_word(&mut state.git_subcommands, b"add");
+                Some(Vcs::Git)
+            }
+            "jj" => {
+                if let Some(subcommand) = vcs_subcommand(Vcs::Jj, &mut args) {
+                    count_word(&mut state.jj_subcommands, &subcommand);
+                }
+                Some(Vcs::Jj)
+            }
+            _ => None,
+        };
+
+        if let Some(time) = time {
+            args.for_each(drop);
+            state.events.push(reports::Event {
+                time,
+                command,
+                man_page: manual,
+                vcs,
+                arguments: signature.finish(),
+            });
+        }
     }
 }
 
-fn main() {
-    let mut rng = rand::thread_rng();
-    let mut state = State::default();
-    if let Some(mut h) = ZshHistory::new() {
-        process_command_history(&mut state, &mut h);
-    }
+fn ranked(counts: &HashMap<String, u32>, limit: usize) -> impl Iterator<Item = String> + '_ {
+    let mut ranked: Vec<_> = counts.iter().map(|(name, count)| (count, name)).collect();
+    ranked.sort_unstable();
+    ranked
+        .into_iter()
+        .rev()
+        .take(limit)
+        .map(|(count, name)| format!("{} ×{count}", name.escape_debug()))
+}
 
-    let mut most_used_man_pages: Vec<_> = state.man_pages.iter().map(|x| (x.1, x.0)).collect();
-    let lookups: u64 = state.man_pages.iter().map(|x| *x.1 as u64).sum();
-    if lookups > 0 {
-        most_used_man_pages.sort_unstable();
-        println!("You looked up manual pages a total of {lookups} times! #RTFM");
-        println!(
-            "{}",
-            [
-                "You just couldn't get enough of reading these manuals:",
-                "In desperate times you turned to these man pages:"
-            ]
-            .choose(&mut rng)
-            .unwrap()
-        );
-        for (count, man_page) in most_used_man_pages.iter().rev().take(15) {
-            println!("{count} {man_page}");
+struct Style {
+    color: bool,
+    columns: usize,
+    rows_left: usize,
+}
+
+impl Style {
+    fn for_stdout() -> Self {
+        let (Width(columns), Height(rows)) =
+            terminal_size_of(io::stdout()).unwrap_or((Width(80), Height(24)));
+        Self {
+            color: io::stdout().is_terminal()
+                && env::var_os("TERM").is_none_or(|value| value != "dumb")
+                && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
+            columns: usize::from(columns).saturating_sub(1).max(1),
+            // Leave room for the shell prompt after the report.
+            rows_left: usize::from(rows).saturating_sub(2).max(1),
         }
-        println!();
     }
 
-    let mut most_used_subcommands: Vec<_> =
-        state.git_subcommands.iter().map(|x| (x.1, x.0)).collect();
-    most_used_subcommands.sort_unstable();
-    println!("Your favorite git subcommands are:");
-    for (count, cmd) in most_used_subcommands.iter().rev().take(5) {
-        println!("{count} {cmd}");
+    fn heading(&mut self, text: &str) {
+        self.line(text, "", "\x1b[1;36m");
     }
-    println!();
 
-    let mut most_used_commands: Vec<_> = state.commands.iter().map(|x| (x.1, x.0)).collect();
-    most_used_commands.sort_unstable();
-    println!("Your top commands are:");
-    for (count, cmd) in most_used_commands.iter().rev().take(15) {
-        println!("{count} {cmd}");
+    fn award(&mut self, title: &str, text: fmt::Arguments<'_>) {
+        self.line(title, &format!("  {text}"), "\x1b[1;33m");
     }
-    println!("... maybe consider sponsoring them?");
+
+    fn note(&mut self, text: &str) {
+        self.line("", &format!("  {text}"), "");
+    }
+
+    fn ranking(&mut self, title: &str, items: impl Iterator<Item = String>, rows: usize) {
+        self.items(title, items, "\x1b[1;36m", rows);
+    }
+
+    fn award_items(&mut self, title: &str, items: impl Iterator<Item = String>) {
+        let rows = if self.rows_left >= 6 { 2 } else { 1 };
+        self.items(title, items, "\x1b[1;33m", rows);
+    }
+
+    fn items(
+        &mut self,
+        title: &str,
+        items: impl Iterator<Item = String>,
+        color: &str,
+        mut rows: usize,
+    ) {
+        let mut label = title;
+        let mut body = String::new();
+        for item in items {
+            if !body.is_empty()
+                && label.width() + body.width() + ", ".len() + item.width() > self.columns
+            {
+                self.line(label, &body, color);
+                rows -= 1;
+                if rows == 0 || self.rows_left == 0 {
+                    return;
+                }
+                label = "";
+                body.clear();
+            }
+            let separator = if body.is_empty() { "  " } else { ", " };
+            body.push_str(separator);
+            body.push_str(&item);
+        }
+        if !body.is_empty() {
+            self.line(label, &body, color);
+        }
+    }
+
+    fn line(&mut self, heading: &str, rest: &str, color: &str) {
+        if self.rows_left == 0 {
+            return;
+        }
+        self.rows_left -= 1;
+        let heading = clip(heading, self.columns);
+        let rest = clip(rest, self.columns - heading.width());
+        if self.color && !heading.is_empty() {
+            println!("{color}{heading}\x1b[0m{rest}");
+        } else {
+            println!("{heading}{rest}");
+        }
+    }
+}
+
+fn clip(text: &str, columns: usize) -> Cow<'_, str> {
+    if columns == 0 {
+        return Cow::Borrowed("");
+    }
+    if text.width() <= columns {
+        return Cow::Borrowed(text);
+    }
+    for (offset, ch) in text.char_indices() {
+        if text[..offset + ch.len_utf8()].width() >= columns {
+            return Cow::Owned(format!("{}…", &text[..offset]));
+        }
+    }
+    Cow::Borrowed(text)
+}
+
+const USAGE: &str = "Usage: linux_wrapped [--year YEAR]\n\nSummarize saved fish and Zsh history. --year uses the local calendar and includes only timestamped entries.\nHISTFILE selects a Zsh history file. An exported fish_history selects a fish session.";
+
+fn main() -> ExitCode {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let year = match args.as_slice() {
+        [] => None,
+        [help] if help == "--help" || help == "-h" => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        [flag, value] if flag == "--year" => {
+            let year = value.to_str().and_then(|year| year.parse().ok());
+            if year.is_none_or(|year| !(1..=9999).contains(&year)) {
+                eprintln!("YEAR must be between 1 and 9999.\n\n{USAGE}");
+                return ExitCode::FAILURE;
+            }
+            year
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    print_report(year);
+    ExitCode::SUCCESS
+}
+
+fn print_report(year: Option<i32>) {
+    let mut state = State::default();
+    if let Some(history) = history::zsh() {
+        process_command_history(&mut state, history, year);
+    }
+    if let Some(history) = history::fish() {
+        process_command_history(&mut state, history, year);
+    }
+    if state.commands.is_empty() {
+        if let Some(year) = year {
+            println!("No timestamped history entries found for {year}.");
+        } else {
+            println!("No saved history entries found.");
+        }
+        return;
+    }
+    let mut style = Style::for_stdout();
+    let detailed_rankings = style.rows_left >= 32;
+    let scope = year.map_or_else(|| "All dates".to_owned(), |year| format!("{year} edition"));
+    let entries: u64 = state.commands.values().map(|&count| u64::from(count)).sum();
+    let commands = state.commands.len();
+    let summary = format!(
+        "{scope}, {entries} saved {}, {commands} distinct {}",
+        if entries == 1 { "entry" } else { "entries" },
+        if commands == 1 { "command" } else { "commands" }
+    );
+    style.heading("LINUX WRAPPED");
+    style.line("", &summary, "");
+    if style.rows_left >= 14 {
+        style.heading("");
+    }
+
+    let command_rows = if detailed_rankings { 4 } else { 1 };
+    let vcs_rows = if detailed_rankings { 2 } else { 1 };
+    style.ranking("Top commands", ranked(&state.commands, 15), command_rows);
+    if style.rows_left >= 8 {
+        let sponsor = "Maybe consider sponsoring them?";
+        let repeat = state
+            .commands
+            .iter()
+            .max_by_key(|&(name, count)| (count, name));
+        let note = repeat
+            .filter(|&(_, &count)| count > 1)
+            .map(|(name, count)| {
+                format!("\"{}\" again? {count} runs. {sponsor}", name.escape_debug())
+            });
+        style.note(
+            note.as_deref()
+                .filter(|text| text.width() + 2 <= style.columns)
+                .unwrap_or(sponsor),
+        );
+    }
+    style.ranking("Git", ranked(&state.git_subcommands, 5), vcs_rows);
+    style.ranking("jj", ranked(&state.jj_subcommands, 5), vcs_rows);
+
+    let lookups: u64 = state
+        .man_pages
+        .values()
+        .map(|&count| u64::from(count))
+        .sum();
+    if lookups > 0 {
+        style.ranking(
+            "Man pages",
+            std::iter::once(format!("{lookups} opened")).chain(ranked(&state.man_pages, 2)),
+            1,
+        );
+    }
+
+    reports::print(&mut style, &state.commands, &mut state.events);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipping_reserves_a_column_for_the_ellipsis() {
+        assert_eq!(clip("工具abcd", 5), "工具…");
+        assert_eq!(clip("abcdef", 1), "…");
+        assert_eq!(clip("工具", 4), "工具");
+        assert_eq!(clip("abcdef", 0), "");
+    }
+
+    fn untimed(command: &[u8]) -> Entry {
+        Entry {
+            command: command.to_vec(),
+            timestamp: None,
+        }
+    }
+
+    #[test]
+    fn fish_multiline_entries_count_the_first_command() {
+        let mut state = State::default();
+        let entries = [b"git\nstatus".as_slice(), b"man\t 2\topen"];
+        process_command_history(&mut state, entries.into_iter().map(untimed), None);
+
+        assert_eq!(state.commands.get("git"), Some(&1));
+        assert!(state.git_subcommands.is_empty());
+        assert_eq!(state.man_pages.get("open"), Some(&1));
+    }
+
+    #[test]
+    fn jj_counts_explicit_subcommands_after_global_options() {
+        let entries = [
+            "jj log",
+            "JJ_CONFIG='my config.toml' jj --no-pager -R 'my repo' --color=never log",
+            "jj -R./repo --at-op=@ st",
+            "jj --config 'user.name=Jane Doe' git fetch",
+            "jj status; echo done",
+            "jj --version",
+            "jj --config-file file.toml",
+            "jj | less",
+            "jj",
+            "git log",
+        ];
+        let mut state = State::default();
+        let history = entries.into_iter().map(|entry| untimed(entry.as_bytes()));
+        process_command_history(&mut state, history, None);
+
+        assert_eq!(state.commands.get("jj"), Some(&9));
+        assert_eq!(state.git_subcommands.get("log"), Some(&1));
+        assert_eq!(
+            state.jj_subcommands,
+            HashMap::from([
+                ("log".to_owned(), 2),
+                ("st".to_owned(), 1),
+                ("git".to_owned(), 1),
+                ("status".to_owned(), 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn git_options_do_not_get_counted_as_subcommands() {
+        let entries = [
+            "git -C '/tmp/my repo' -c core.pager=cat status",
+            "g --git-dir=.git --no-pager status",
+            "git --version",
+            "git --exec-path",
+            "git --exec-path=/somewhere log",
+            "gca -m 'a commit'",
+        ];
+        let mut state = State::default();
+        process_command_history(
+            &mut state,
+            entries.into_iter().map(|entry| untimed(entry.as_bytes())),
+            None,
+        );
+        assert_eq!(
+            state.git_subcommands,
+            HashMap::from([
+                ("status".to_owned(), 2),
+                ("log".to_owned(), 1),
+                ("commit".to_owned(), 1),
+            ])
+        );
+    }
 }

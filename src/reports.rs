@@ -31,12 +31,17 @@ struct Highlights<'a> {
     repeat_pair: Option<((&'a str, &'a str), u32)>,
 }
 
-pub fn print(style: &mut Style, commands: &HashMap<String, u32>, events: &mut [Event]) {
+pub fn print(
+    style: &mut Style,
+    commands: &HashMap<String, u32>,
+    typed_commands: &HashMap<String, u32>,
+    events: &mut [Event],
+) {
     let deep_cuts = commands.values().filter(|&&count| count == 1).count();
     if style.rows_left < 2 || (deep_cuts == 0 && events.is_empty()) {
         return;
     }
-    let highlights = summarize(commands, events);
+    let highlights = summarize(typed_commands, events);
     if style.rows_left >= 9 {
         style.heading("");
     }
@@ -78,7 +83,7 @@ pub fn print(style: &mut Style, commands: &HashMap<String, u32>, events: &mut [E
             (
                 typed,
                 corrected,
-                commands.get(typed).copied().unwrap_or(matches),
+                typed_commands.get(typed).copied().unwrap_or(matches),
             )
         })
         .collect();

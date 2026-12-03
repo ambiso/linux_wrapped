@@ -31,6 +31,7 @@ struct State {
     git_subcommands: HashMap<String, u32>,
     jj_subcommands: HashMap<String, u32>,
     commands: HashMap<String, u32>,
+    typed_commands: HashMap<String, u32>,
     events: Vec<reports::Event>,
 }
 
@@ -147,19 +148,19 @@ fn process_command_history(
         let Ok(command) = String::from_utf8(command) else {
             continue;
         };
-        *state.commands.entry(command.clone()).or_default() += 1;
-
         let known_alias = aliases.contains(&command);
-        let (target, prefix) = aliases.resolve(&command).unwrap_or_else(|| {
-            // An unsupported definition still overrides the built-in alias shortcuts.
-            (if known_alias { "" } else { command.as_str() }, Vec::new())
-        });
+        let resolved = aliases.resolve(&command);
+        let categorize = resolved.is_some() || !known_alias;
+        let (target, prefix) = resolved.unwrap_or((command.as_str(), Vec::new()));
+        *state.commands.entry(target.to_owned()).or_default() += 1;
+        *state.typed_commands.entry(command.clone()).or_default() += 1;
+
         let mut signature = DefaultHasher::new();
         let mut args = prefix
             .into_iter()
             .chain(words.inspect(|word| word.hash(&mut signature)));
         let mut manual = None;
-        let vcs = match target {
+        let vcs = match if categorize { target } else { "" } {
             "man" => {
                 manual = man_page(&mut args);
                 if let Some(page) = &manual {
@@ -167,18 +168,10 @@ fn process_command_history(
                 }
                 None
             }
-            "g" | "git" => {
+            "git" => {
                 if let Some(subcommand) = vcs_subcommand(Vcs::Git, &mut args) {
                     count_word(&mut state.git_subcommands, &subcommand);
                 }
-                Some(Vcs::Git)
-            }
-            "gc" | "gca" => {
-                count_word(&mut state.git_subcommands, b"commit");
-                Some(Vcs::Git)
-            }
-            "ga" | "gau" => {
-                count_word(&mut state.git_subcommands, b"add");
                 Some(Vcs::Git)
             }
             "jj" => {
@@ -363,15 +356,15 @@ fn run() -> Result<(), String> {
         return Err("Only one alias listing can use standard input.".to_owned());
     }
 
-    let read_aliases = |path: Option<PathBuf>| match path {
+    let read_aliases = |path: Option<PathBuf>, defaults: fn() -> Aliases| match path {
         Some(path) => Aliases::read(&path)
             .map_err(|error| format!("Could not read alias listing {} ({error}).", path.display())),
-        None => Ok(Aliases::default()),
+        None => Ok(defaults()),
     };
     print_report(
         year,
-        &read_aliases(fish_aliases)?,
-        &read_aliases(zsh_aliases)?,
+        &read_aliases(fish_aliases, Aliases::from_fish_config)?,
+        &read_aliases(zsh_aliases, Aliases::from_zsh_config)?,
     );
     Ok(())
 }
@@ -444,7 +437,12 @@ fn print_report(year: Option<i32>, fish_aliases: &Aliases, zsh_aliases: &Aliases
         );
     }
 
-    reports::print(&mut style, &state.commands, &mut state.events);
+    reports::print(
+        &mut style,
+        &state.commands,
+        &state.typed_commands,
+        &mut state.events,
+    );
 }
 
 #[cfg(test)]
@@ -538,10 +536,11 @@ mod tests {
                 ("commit".to_owned(), 1),
             ])
         );
+        assert_eq!(state.commands, HashMap::from([("git".to_owned(), 6)]));
     }
 
     #[test]
-    fn alias_arguments_feed_categories_and_top_commands_keep_typed_names() {
+    fn alias_arguments_feed_categories_and_top_commands_group_targets() {
         let aliases = Aliases::parse(
             br#"alias gs='g status'
 alias g='git -C "my repo"'
@@ -562,7 +561,15 @@ alias ga='echo test | cat'
         );
         assert_eq!(state.jj_subcommands, HashMap::from([("log".to_owned(), 1)]));
         assert_eq!(state.man_pages, HashMap::from([("git".to_owned(), 1)]));
-        assert_eq!(state.commands.get("gs"), Some(&1));
-        assert!(!state.commands.contains_key("git"));
+        assert_eq!(
+            state.commands,
+            HashMap::from([
+                ("git".to_owned(), 2),
+                ("jj".to_owned(), 1),
+                ("man".to_owned(), 1),
+                ("ga".to_owned(), 1),
+            ])
+        );
+        assert_eq!(state.typed_commands.get("gs"), Some(&1));
     }
 }

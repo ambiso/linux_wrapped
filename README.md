@@ -34,18 +34,23 @@ to turn off colour.
 
 ## Aliases
 
-Pipe the listing from your current shell into Linux Wrapped so it can recognise
-aliases for Git, Jujutsu and `man`. Use the command for your shell.
+Linux Wrapped groups recognised aliases with their target in Top commands and
+uses the expanded command for Git, Jujutsu and man-page stats. By default it
+reads literal alias definitions from your fish `config.fish` and `conf.d/*.fish`
+or Zsh `.zshrc`, along with built-in Git shortcuts such as `g` and `gca`.
+
+For aliases defined dynamically or loaded from other files, pipe the listing
+from your current shell.
 
 ```sh
 alias | nix run . -- --fish-aliases -
 alias -rL | nix run . -- --zsh-aliases -
 ```
 
-You can also pass a saved listing as a file, or supply both shells' listings
-with the two options. Linux Wrapped parses literal commands and fixed arguments
-as text. It never evaluates alias bodies or loads shell configuration. Top
-commands are counted as typed.
+Each explicit listing replaces discovery for that shell. You can also pass a
+saved listing as a file, or supply both shells' listings with the two options.
+Linux Wrapped reads these files as text and resolves literal commands and fixed
+arguments without running shell code.
 
 ## AI assistance
 

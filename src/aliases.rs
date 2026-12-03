@@ -1,13 +1,13 @@
 use std::{
     collections::HashMap,
+    env,
     fs::{self, File},
     io::{self, BufRead, BufReader},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use shlex::bytes;
 
-#[derive(Default)]
 pub struct Aliases(HashMap<String, Option<Alias>>);
 
 struct Alias {
@@ -16,25 +16,91 @@ struct Alias {
     use_literal_command: bool,
 }
 
+impl Default for Aliases {
+    fn default() -> Self {
+        Self(HashMap::from([
+            git_shortcut("g", None),
+            git_shortcut("gc", Some(b"commit")),
+            git_shortcut("gca", Some(b"commit")),
+            git_shortcut("ga", Some(b"add")),
+            git_shortcut("gau", Some(b"add")),
+        ]))
+    }
+}
+
+fn git_shortcut(name: &str, subcommand: Option<&[u8]>) -> (String, Option<Alias>) {
+    (
+        name.to_owned(),
+        Some(Alias {
+            command: "git".to_owned(),
+            args: subcommand.into_iter().map(<[u8]>::to_vec).collect(),
+            use_literal_command: true,
+        }),
+    )
+}
+
 impl Aliases {
+    pub fn from_fish_config() -> Self {
+        let mut aliases = Self::default();
+        let config = env::var_os("XDG_CONFIG_HOME")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home::home_dir().map(|home| home.join(".config")));
+        if let Some(config) = config {
+            let fish = config.join("fish");
+            if let Ok(entries) = fs::read_dir(fish.join("conf.d")) {
+                let mut snippets: Vec<_> = entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "fish"))
+                    .collect();
+                snippets.sort_unstable();
+                for snippet in snippets {
+                    aliases.read_config(&snippet);
+                }
+            }
+            aliases.read_config(&fish.join("config.fish"));
+        }
+        aliases
+    }
+
+    pub fn from_zsh_config() -> Self {
+        let mut aliases = Self::default();
+        if let Some(config) = env::var_os("ZDOTDIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(home::home_dir)
+        {
+            aliases.read_config(&config.join(".zshrc"));
+        }
+        aliases
+    }
+
+    fn read_config(&mut self, path: &Path) {
+        if let Ok(reader) = open_file(path) {
+            let _ = self.read_definitions(reader);
+        }
+    }
+
     pub fn read(path: &Path) -> io::Result<Self> {
         if path == Path::new("-") {
             return Self::parse(io::stdin().lock());
         }
-        if !fs::metadata(path)?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a regular file",
-            ));
-        }
-        Self::parse(BufReader::new(File::open(path)?))
+        Self::parse(open_file(path)?)
     }
 
     pub fn parse(reader: impl BufRead) -> io::Result<Self> {
         let mut aliases = Self::default();
+        aliases.read_definitions(reader)?;
+        Ok(aliases)
+    }
+
+    fn read_definitions(&mut self, reader: impl BufRead) -> io::Result<()> {
         for line in reader.split(b'\n') {
             let line = line?;
-            let Some(words) = bytes::split(&line) else {
+            let line = line.trim_ascii_end();
+            let line = line.strip_suffix(b";").unwrap_or(line);
+            let Some(words) = bytes::split(line) else {
                 continue;
             };
             let (name, body) = match words.as_slice() {
@@ -51,10 +117,10 @@ impl Aliases {
                 continue;
             };
             if !name.is_empty() && !name.starts_with('-') && !name.contains(char::is_whitespace) {
-                aliases.0.insert(name.to_owned(), Alias::parse(body));
+                self.0.insert(name.to_owned(), Alias::parse(body));
             }
         }
-        Ok(aliases)
+        Ok(())
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -77,6 +143,16 @@ impl Aliases {
         }
         None
     }
+}
+
+fn open_file(path: &Path) -> io::Result<BufReader<File>> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    File::open(path).map(BufReader::new)
 }
 
 impl Alias {

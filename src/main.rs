@@ -1,3 +1,4 @@
+mod agents;
 mod aliases;
 mod history;
 mod reports;
@@ -33,6 +34,7 @@ struct State {
     commands: HashMap<String, u32>,
     typed_commands: HashMap<String, u32>,
     events: Vec<reports::Event>,
+    agent_usage: agents::Usage,
 }
 
 fn vcs_subcommand(vcs: Vcs, args: &mut impl Iterator<Item = Vec<u8>>) -> Option<Vec<u8>> {
@@ -155,36 +157,52 @@ fn process_command_history(
         *state.commands.entry(target.to_owned()).or_default() += 1;
         *state.typed_commands.entry(command.clone()).or_default() += 1;
 
+        let launch =
+            agents::Launch::from_command(target).or_else(|| agents::Launch::from_command(&command));
         let mut signature = DefaultHasher::new();
-        let mut args = prefix
-            .into_iter()
-            .chain(words.inspect(|word| word.hash(&mut signature)));
+        let mut agent_args = Vec::new();
         let mut manual = None;
-        let vcs = match if categorize { target } else { "" } {
-            "man" => {
-                manual = man_page(&mut args);
-                if let Some(page) = &manual {
-                    *state.man_pages.entry(page.clone()).or_default() += 1;
+        let vcs = {
+            let mut args = prefix
+                .into_iter()
+                .chain(words.inspect(|word| word.hash(&mut signature)))
+                .inspect(|word| {
+                    if launch.is_some() {
+                        agent_args.push(word.clone());
+                    }
+                });
+            let vcs = match if categorize { target } else { "" } {
+                "man" => {
+                    manual = man_page(&mut args);
+                    if let Some(page) = &manual {
+                        *state.man_pages.entry(page.clone()).or_default() += 1;
+                    }
+                    None
                 }
-                None
-            }
-            "git" => {
-                if let Some(subcommand) = vcs_subcommand(Vcs::Git, &mut args) {
-                    count_word(&mut state.git_subcommands, &subcommand);
+                "git" => {
+                    if let Some(subcommand) = vcs_subcommand(Vcs::Git, &mut args) {
+                        count_word(&mut state.git_subcommands, &subcommand);
+                    }
+                    Some(Vcs::Git)
                 }
-                Some(Vcs::Git)
-            }
-            "jj" => {
-                if let Some(subcommand) = vcs_subcommand(Vcs::Jj, &mut args) {
-                    count_word(&mut state.jj_subcommands, &subcommand);
+                "jj" => {
+                    if let Some(subcommand) = vcs_subcommand(Vcs::Jj, &mut args) {
+                        count_word(&mut state.jj_subcommands, &subcommand);
+                    }
+                    Some(Vcs::Jj)
                 }
-                Some(Vcs::Jj)
+                _ => None,
+            };
+            if time.is_some() || launch.is_some() {
+                args.for_each(drop);
             }
-            _ => None,
+            vcs
         };
 
+        if let Some(launch) = launch {
+            state.agent_usage.record(launch, &agent_args);
+        }
         if let Some(time) = time {
-            args.for_each(drop);
             state.events.push(reports::Event {
                 time,
                 command,
@@ -442,6 +460,7 @@ fn print_report(year: Option<i32>, fish_aliases: &Aliases, zsh_aliases: &Aliases
         &state.commands,
         &state.typed_commands,
         &mut state.events,
+        &state.agent_usage,
     );
 }
 

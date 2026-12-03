@@ -8,7 +8,7 @@ use std::{
 use time::{Month, OffsetDateTime};
 use unicode_width::UnicodeWidthStr;
 
-use crate::{Style, Vcs};
+use crate::{agents::Usage, Style, Vcs};
 
 pub struct Event {
     pub time: OffsetDateTime,
@@ -36,9 +36,11 @@ pub fn print(
     commands: &HashMap<String, u32>,
     typed_commands: &HashMap<String, u32>,
     events: &mut [Event],
+    agent_usage: &Usage,
 ) {
     let deep_cuts = commands.values().filter(|&&count| count == 1).count();
-    if style.rows_left < 2 || (deep_cuts == 0 && events.is_empty()) {
+    let coding_agents = agent_usage.summary();
+    if style.rows_left < 2 || (deep_cuts == 0 && events.is_empty() && coding_agents.is_empty()) {
         return;
     }
     let highlights = summarize(typed_commands, events);
@@ -46,6 +48,28 @@ pub fn print(
         style.heading("");
     }
     style.heading("The highlight reel");
+    if !coding_agents.is_empty() {
+        let title = "Vibe check";
+        let joke = ". The robots want credit.";
+        let joke = if title.width() + 2 + coding_agents.width() + joke.width() <= style.columns {
+            joke
+        } else {
+            ""
+        };
+        style.award(title, format_args!("{coding_agents}{joke}"));
+        if agent_usage.vibe_yolo > 0 {
+            style.note(&format!(
+                "Mistral Vibe --yolo ×{}. Permission slips are optional, apparently.",
+                agent_usage.vibe_yolo
+            ));
+        }
+        if agent_usage.claude_skip_permissions > 0 {
+            style.note(&format!(
+                "Claude --dangerously-skip-permissions ×{}. What could go wrong?",
+                agent_usage.claude_skip_permissions
+            ));
+        }
+    }
     if let Some((weekday, hour, count)) = highlights.prime_time {
         let day = [
             "Mondays",

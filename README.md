@@ -4,7 +4,10 @@
 
 Linux Wrapped turns saved fish and Zsh history into a short terminal report. See
 your top commands, favourite Git and Jujutsu subcommands, most-read man pages,
-and a highlight reel of streaks, comebacks and spelling mishaps.
+and a highlight reel of streaks, comebacks and spelling mishaps. The vibe check
+tallies Codex, Claude and Mistral Vibe, including wrappers like `claude-max` and
+named `nix run` packages. It also calls out Mistral Vibe's `--yolo` and Claude's
+`--dangerously-skip-permissions` when they appear in saved command arguments.
 
 ## Run
 
